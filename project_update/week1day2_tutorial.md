@@ -337,6 +337,58 @@ policy_wording = (DATA / "policy_wording.md").read_text(encoding="utf-8")
 
 Result: **25 claims, 25 labels, 50 policies**, and a contract of **1,369 words**. The policies are also filed by ID, so `policies["POL-2001"]` finds one directly.
 
+**What is `policies`?** It's a **dictionary of all 50 customer policies, filed by policy ID**:
+
+```python
+policies = {policy["policy_id"]: policy for policy in load("policies.json")}
+```
+
+`load("policies.json")` returns a **list** of 50 policy dictionaries, in file order:
+
+```python
+[
+    {"policy_id": "POL-2001", "customer_id": "CUS-3001", "plan": "premium", ...},
+    {"policy_id": "POL-2002", ...},
+    ...  # 50 policies
+]
+```
+
+The `{ ... for policy in ...}` part is a **dictionary comprehension**. It goes through that list and files each policy under its own ID:
+
+```python
+policies = {
+    "POL-2001": {"policy_id": "POL-2001", "customer_id": "CUS-3001", "plan": "premium", "add_ons": [],
+                 "purchased_on": "2026-04-22", "trip": {...}, "travelers": ["Maya Patel"], "status": "active"},
+    "POL-2002": {...},
+    ...  # 50 entries
+}
+```
+
+- **Key:** `policy["policy_id"]`, for example `"POL-2001"`
+- **Value:** that whole policy dictionary
+
+Written as an ordinary loop, it does the same as:
+
+```python
+policies = {}
+for policy in load("policies.json"):
+    policies[policy["policy_id"]] = policy
+```
+
+Why a dictionary instead of the list? To find a policy in a list, you'd have to search through it: `[p for p in policy_list if p["policy_id"] == "POL-2001"][0]`. With a dictionary you jump straight to it, like looking a name up in a phone book: `policies["POL-2001"]`. It's the same idea as `labels`, which files the handlers' decisions by claim ID.
+
+Where it's used later:
+
+| Code | What it does with `policies` |
+|---|---|
+| `make_user_prompt(claim)` in Part 2 | `policies[claim["policy_id"]]` looks up the policy for a claim and puts it in the prompt |
+| `decide_with_jev(claim)` in Part 3 | The same lookup, to give Jev the policy as part of its facts |
+| `get_policy(policy_id)` in Part 4 | `policies.get(policy_id)` looks it up when the agent asks |
+
+None of these functions receives `policies` as an input. They use the variable defined here, because a variable created at the top level of a notebook can be read inside any function defined after it. So this cell has to run before them; otherwise you'll get `NameError: name 'policies' is not defined`.
+
+There are **50 policies but only 25 claims**. Some policies belong to customers who haven't made a claim in this queue, and the extra test sets (held-out, harder) use others.
+
 **`labels` vs `label`: what's the difference?** Labels *are* the handlers' decisions. "Label" is the machine-learning word for *the correct answer*: a human handler already decided each claim, and that decision is the claim's label, which we use to mark the AI's answers.
 
 - **`labels` (plural)** is one dictionary holding **all** the decisions, keyed by claim ID:
@@ -686,14 +738,30 @@ It returns the list of 25 marked results, which the later cells use for tables a
 ```python
 luna_low    = run("openai/gpt-6-luna", "low", claims, labels)
 luna_medium = run("openai/gpt-6-luna", "medium", claims, labels)
+deepseek_low = run("deepseek/deepseek-v4.1-flash-1017", "low", claims, labels)   # added
 gemini      = run("google/gemini-3.5-flash-lite", "low", claims, labels)
 ```
 
 - **GPT-6 Luna** at low effort
 - **GPT-6 Luna** at medium effort: the same model with more thinking. Does it pay off?
+- **DeepSeek V4.1 Flash** at low effort: an added experiment, not part of the original lab (see below)
 - **Gemini 3.5 Flash Lite** at low effort: a small, cheap model from another company
 
 Each run makes 25 calls, so it takes a little while. A cell with only the comment `# Add your own experiments here!` is left for you. Try for example `my_run = run("<model id from openrouter.ai>", "low", claims, labels)`.
+
+**The DeepSeek experiment.** In the notebook, this cell comes right after the `luna_low` cell. It shows how to test any other model: only the model name changes, because OpenRouter gives one key and one address for models from every company.
+
+- **The model:** `deepseek/deepseek-v4.1-flash-1017` is DeepSeek's newest and cheapest model on OpenRouter: $0.02 per million input tokens and $0.20 per million output tokens. A **token** is a chunk of text, roughly ¾ of a word. The date in the name (`1017`) pins one exact version, so your results stay comparable between runs. IDs starting with `~`, such as `~deepseek/deepseek-flash-latest`, switch to whatever version is newest.
+- **Why it works with `decide()`:** the model supports both the answer form (Structured Outputs) and reasoning effort. `decide()` asks OpenRouter to use only providers that support both (`require_parameters`), so a model without them fails with a "no endpoints found" error.
+- **A new variable:** the results go into `deepseek_low`, not `luna_low`. Later cells use `luna_low` as *Luna's* results (the Jev comparison and the LLM-vs-agent comparison), so overwriting it would mix the two models up.
+- **Seeing the results:** run `show_misses(deepseek_low, labels)` to see its mistakes. To put DeepSeek in the comparison tables, add `deepseek_low` to the lists:
+
+  ```python
+  scored = pd.DataFrame(luna_low + luna_medium + gemini + deepseek_low)
+  experiments = [luna_low, luna_medium, gemini, sol, agent_results, deepseek_low]
+  ```
+
+- **Test one claim first:** `decide(claims[0], "deepseek/deepseek-v4.1-flash-1017", "low")` costs a fraction of a cent and checks the model works before you spend on all 25.
 
 **Results by difficulty (*Compare accuracy by difficulty*).**
 
@@ -820,6 +888,64 @@ def record_decision(claim_id, decision, payout, rationale) -> str:
 - `@tool` turns an ordinary function into something the AI is allowed to call. The function's name, its inputs and the text in triple quotes become the tool's description, which is how the AI knows what the tool does and when to use it.
 - `get_policy` looks up a policy by its ID. If the ID doesn't exist, it says so instead of crashing, so the agent can recover.
 - `record_decision` saves the AI's decision into a dictionary called `recorded`, a stand-in for a real claims system. Its `decision` input is limited to approve, decline or refer, just like the answer form.
+
+**`get_policy`, line by line.**
+
+```python
+@tool
+def get_policy(policy_id: str) -> str:
+    """Look up a customer's policy record: the plan, the add-ons, the purchase date, the trip and the travelers."""
+    policy = policies.get(policy_id)
+    return json.dumps(policy, indent=2) if policy else f"There is no policy {policy_id}"
+```
+
+*The signature:* `def get_policy(policy_id: str) -> str:`
+
+- `policy_id` is the one input, for example `"POL-2001"`.
+- `: str` is a **type hint**: it says `policy_id` should be a string (text).
+- `-> str` says the function **returns** a string.
+
+In ordinary Python, type hints are only notes and Python doesn't enforce them. In a tool they do real work, because LangChain reads them to tell the model "this tool takes one text input called `policy_id`."
+
+*The docstring:* the text in triple quotes is the function's description. For the agent it's the **tool's description**, the only explanation the model gets of what the tool does. It also lists what's in the record (plan, add-ons, purchase date, trip, travelers), so the model knows this is where to find the information the policy wording asks about.
+
+*The lookup:* `policy = policies.get(policy_id)` looks the ID up in the `policies` dictionary from Part 1:
+
+- If it's found, you get that policy's dictionary.
+- If it isn't found, you get **`None`** (Python's "nothing").
+
+The difference from `policies[policy_id]` matters here. With square brackets, a missing ID **crashes** with a `KeyError`. Models sometimes get an ID wrong, for example `"POL-201"` or `"pol-2001"`. With `.get()`, a bad ID doesn't break the agent.
+
+*The answer:* `return A if condition else B` is a one-line **if/else**. Written out in full:
+
+```python
+if policy:                                   # found it (not None)
+    return json.dumps(policy, indent=2)      # the record as nicely indented JSON text
+else:                                        # nothing found
+    return f"There is no policy {policy_id}" # a plain message instead of a crash
+```
+
+- `json.dumps(policy, indent=2)` turns the dictionary into JSON **text**. A tool's result goes back to the model as text, so it has to be a string, and `indent=2` makes it easy to read. It's the same formatting `make_user_prompt` used in Part 2.
+- `f"There is no policy {policy_id}"` puts the ID into the message, for example `"There is no policy POL-9999"`. The model reads this and can recover, for example by checking the `policy_id` in the claim and trying again.
+
+You can try the tool yourself in a new cell:
+
+```python
+print(get_policy.invoke({"policy_id": "POL-2001"}))   # the policy as JSON
+print(get_policy.invoke({"policy_id": "POL-9999"}))   # There is no policy POL-9999
+```
+
+*What `@tool` adds:* the decorator wraps the function into a LangChain tool. It builds a description for the model from three parts of the function:
+
+| Part of the function | Becomes |
+|---|---|
+| Name `get_policy` | The tool's name |
+| Docstring | The tool's description |
+| `policy_id: str` | The tool's input: one string called `policy_id` |
+
+The model never sees or runs the Python code itself. It only sees that description. When it wants a policy, it answers with a request like *"call `get_policy` with `policy_id = "POL-2001"`"*. LangChain then runs the real function and passes the returned text back to the model. Then the loop continues.
+
+*Where the ID comes from:* the agent's user prompt holds only the claim (`make_claim_prompt`, below), and the claim includes `"policy_id": "POL-2001"`. The model reads the ID there and passes it to the tool. That's the job `make_user_prompt` did automatically in Part 2; here the agent does it itself.
 
 **Building the agent (*Build the claims agent*).**
 
